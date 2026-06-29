@@ -1,0 +1,25 @@
+T11BC 000:003.781   SEGGER J-Link V8.78 Log File
+T11BC 000:003.897   DLL Compiled: Oct 16 2025 08:27:36
+T11BC 000:003.900   Logging started @ 2026-06-29 07:08
+T11BC 000:003.903   Process: C:\Keil_v5\UV4\UV4.exe
+T11BC 000:003.909 - 3.906ms 
+T11BC 000:003.915 JLINK_SetWarnOutHandler(...)
+T11BC 000:003.918 - 0.003ms 
+T11BC 000:003.922 JLINK_OpenEx(...)
+T11BC 000:007.729   
+  ***** Warning: 
+T11BC 000:007.742   Out of sync , resynchronizing...
+T11BC 002:509.467   
+  ***** Warning: 
+T11BC 002:509.501   Out of sync , resynchronizing...
+T11BC 002:513.122   
+  ***** Warning: 
+T11BC 002:513.144   Out of sync , resynchronizing...
+T11BC 002:513.171   
+  ***** Error: 
+T11BC 002:513.178   Cannot connect to J-Link
+T11BC 002:513.406 - 2509.483ms returns "Cannot connect to J-Link"
+T11BC 005:152.395 JLINK_Close()
+T11BC 005:155.957 - 3.561ms
+T11BC 005:155.979   
+T11BC 005:155.983   Closed
