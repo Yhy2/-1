@@ -3,6 +3,7 @@
 "led_test\main.o"
 "led_test\stm32f1xx_it.o"
 "led_test\stm32f1xx_hal_msp.o"
+"led_test\drive.o"
 "led_test\stm32f1xx_hal_gpio_ex.o"
 "led_test\stm32f1xx_hal_tim.o"
 "led_test\stm32f1xx_hal_tim_ex.o"
