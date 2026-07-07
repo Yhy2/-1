@@ -115,8 +115,9 @@ extern UART_HandleTypeDef huart1;
 #endif
 
 #define DRIVE_UART_RX_BUF_SIZE   64
-#define DRIVE_UART_TX_BUF_SIZE   160
+#define DRIVE_UART_TX_BUF_SIZE   220
 #define DRIVE_UART_TX_TIMEOUT    50
+#define DRIVE_UART_TX_WAIT_LOOPS 720000U
 typedef enum
 {
     WHEEL_FRONT_LEFT = 0,
@@ -125,6 +126,14 @@ typedef enum
     WHEEL_REAR_RIGHT,
     WHEEL_COUNT
 } WheelId;
+
+typedef enum
+{
+    DRIVE_MODE_SAFE = 0,
+    DRIVE_MODE_RC,
+    DRIVE_MODE_TEST,
+    DRIVE_MODE_AUTO
+} DriveMode;
 
 typedef struct
 {
@@ -153,6 +162,10 @@ static int16_t s_last_front_right = 0;
 static int16_t s_last_rear_left = 0;
 static int16_t s_last_rear_right = 0;
 static uint8_t s_enable_requested = 0;
+static DriveMode s_mode = DRIVE_MODE_SAFE;
+static uint8_t s_armed = 0;
+static uint8_t s_failsafe_active = 0;
+static uint32_t s_last_command_tick = 0;
 
 static uint16_t s_uart_rx_len = 0;
 static char s_uart_line[DRIVE_UART_RX_BUF_SIZE];
@@ -173,23 +186,41 @@ static void Drive_ApplyEnable(void);
 static void Drive_PollUart(void);
 static void Drive_InputByte(uint8_t byte);
 static void Drive_ParseCommand(char *line);
+static const char *Drive_ModeName(DriveMode mode);
+static void Drive_SetMode(DriveMode mode);
+static void Drive_Arm(void);
+static void Drive_Disarm(void);
+static void Drive_RecordCommandActivity(void);
+static void Drive_CheckCommandTimeout(void);
+static uint8_t Drive_MotionAllowed(const char *command_name);
 static void Drive_ToUpper(char *text);
 static void Drive_UART_Send(const char *text);
 static void Drive_UART_Sendf(const char *format, ...);
+static uint8_t Drive_UART_WaitFlag(uint32_t flag);
+static void Drive_UART_ClearErrors(void);
 static void Drive_SendWheelAck(const char *command_name);
 static uint16_t Drive_ReadSpeedArg(int argc, int value);
 
 HAL_StatusTypeDef Drive_Init(void)
 {
+    s_mode = DRIVE_MODE_SAFE;
+    s_armed = 0;
+    s_failsafe_active = 0;
+    s_last_command_tick = HAL_GetTick();
     Drive_Stop();
 
     s_uart_rx_len = 0;
-    Drive_UART_Sendf("OK DRIVE READY max=%d default=%d step_limit=%d max_step_hz=%lu turn_angle=%d\r\n",
+    Drive_UART_Send("OK BOOT\r\n");
+    Drive_UART_Sendf("OK DRIVE READY ver=%d mode=%s armed=%d max=%d default=%d step_limit=%d step_hz=%lu turn_angle=%d timeout=%lu\r\n",
+                     DRIVE_PROTOCOL_VERSION,
+                     Drive_ModeName(s_mode),
+                     s_armed,
                      DRIVE_MAX_SPEED,
                      s_default_speed,
                      DRIVE_STEP_LIMIT,
                      (unsigned long)DRIVE_MAX_STEP_FREQ_HZ,
-                     DRIVE_MAX_TURN_ANGLE_DEG);
+                     DRIVE_MAX_TURN_ANGLE_DEG,
+                     (unsigned long)DRIVE_CMD_TIMEOUT_MS);
 
     return HAL_OK;
 }
@@ -197,6 +228,7 @@ HAL_StatusTypeDef Drive_Init(void)
 void Drive_Task(void)
 {
     Drive_PollUart();
+    Drive_CheckCommandTimeout();
     Drive_ApplyEnable();
     Drive_UpdateSteps();
 }
@@ -480,6 +512,8 @@ static void Drive_PollUart(void)
     uint8_t byte;
     uint8_t count = 0;
 
+    Drive_UART_ClearErrors();
+
     while ((count < DRIVE_UART_RX_BUF_SIZE) &&
            (__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_RXNE) != RESET))
     {
@@ -490,7 +524,7 @@ static void Drive_PollUart(void)
 
     if (__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_ORE) != RESET)
     {
-        __HAL_UART_CLEAR_OREFLAG(&DRIVE_UART_HANDLE);
+        Drive_UART_ClearErrors();
     }
 }
 
@@ -517,9 +551,115 @@ static void Drive_InputByte(uint8_t byte)
     }
 }
 
+static const char *Drive_ModeName(DriveMode mode)
+{
+    switch (mode)
+    {
+        case DRIVE_MODE_RC:
+            return "RC";
+
+        case DRIVE_MODE_TEST:
+            return "TEST";
+
+        case DRIVE_MODE_AUTO:
+            return "AUTO";
+
+        case DRIVE_MODE_SAFE:
+        default:
+            return "SAFE";
+    }
+}
+
+static void Drive_SetMode(DriveMode mode)
+{
+    Drive_Stop();
+    s_mode = mode;
+    s_armed = (mode == DRIVE_MODE_TEST) ? 1U : 0U;
+    s_failsafe_active = 0;
+    s_last_command_tick = HAL_GetTick();
+    Drive_UART_Sendf("OK MODE mode=%s armed=%d failsafe=%d\r\n",
+                     Drive_ModeName(s_mode),
+                     s_armed,
+                     s_failsafe_active);
+}
+
+static void Drive_Arm(void)
+{
+    if (s_mode != DRIVE_MODE_RC)
+    {
+        Drive_UART_Sendf("ERR ARM MODE mode=%s\r\n", Drive_ModeName(s_mode));
+        return;
+    }
+
+    s_armed = 1;
+    s_failsafe_active = 0;
+    Drive_RecordCommandActivity();
+    Drive_UART_Sendf("OK ARM mode=%s timeout=%lu\r\n",
+                     Drive_ModeName(s_mode),
+                     (unsigned long)DRIVE_CMD_TIMEOUT_MS);
+}
+
+static void Drive_Disarm(void)
+{
+    Drive_Stop();
+    s_armed = 0;
+    s_failsafe_active = 0;
+    s_last_command_tick = HAL_GetTick();
+    Drive_UART_Sendf("OK DISARM mode=%s\r\n", Drive_ModeName(s_mode));
+}
+
+static void Drive_RecordCommandActivity(void)
+{
+    s_last_command_tick = HAL_GetTick();
+}
+
+static void Drive_CheckCommandTimeout(void)
+{
+    uint32_t now;
+
+    if ((s_armed == 0U) || (s_mode != DRIVE_MODE_RC))
+    {
+        return;
+    }
+
+    now = HAL_GetTick();
+    if ((uint32_t)(now - s_last_command_tick) >= DRIVE_CMD_TIMEOUT_MS)
+    {
+        Drive_Stop();
+        s_armed = 0;
+        s_failsafe_active = 1;
+        s_last_command_tick = now;
+        Drive_UART_Send("ERR FAILSAFE timeout\r\n");
+    }
+}
+
+static uint8_t Drive_MotionAllowed(const char *command_name)
+{
+    if ((s_mode == DRIVE_MODE_TEST) && (s_armed != 0U))
+    {
+        return 1U;
+    }
+
+    if ((s_mode == DRIVE_MODE_RC) &&
+        (s_armed != 0U) &&
+        (s_failsafe_active == 0U))
+    {
+        Drive_RecordCommandActivity();
+        return 1U;
+    }
+
+    Drive_UART_Sendf("ERR LOCKED cmd=%s mode=%s armed=%d failsafe=%d\r\n",
+                     command_name,
+                     Drive_ModeName(s_mode),
+                     s_armed,
+                     s_failsafe_active);
+    return 0U;
+}
+
 static void Drive_ParseCommand(char *line)
 {
     char command[12] = {0};
+    char mode_arg[8] = {0};
     int p1 = 0;
     int p2 = 0;
     int p3 = 0;
@@ -536,27 +676,39 @@ static void Drive_ParseCommand(char *line)
 
     if (strcmp(command, "F") == 0)
     {
-        speed = Drive_ReadSpeedArg(argc, p1);
-        Drive_Forward(speed);
-        Drive_SendWheelAck("F");
+        if (Drive_MotionAllowed("F") != 0U)
+        {
+            speed = Drive_ReadSpeedArg(argc, p1);
+            Drive_Forward(speed);
+            Drive_SendWheelAck("F");
+        }
     }
     else if (strcmp(command, "B") == 0)
     {
-        speed = Drive_ReadSpeedArg(argc, p1);
-        Drive_Backward(speed);
-        Drive_SendWheelAck("B");
+        if (Drive_MotionAllowed("B") != 0U)
+        {
+            speed = Drive_ReadSpeedArg(argc, p1);
+            Drive_Backward(speed);
+            Drive_SendWheelAck("B");
+        }
     }
     else if (strcmp(command, "SL") == 0)
     {
-        speed = Drive_ReadSpeedArg(argc, p1);
-        Drive_StrafeLeft(speed);
-        Drive_SendWheelAck("SL");
+        if (Drive_MotionAllowed("SL") != 0U)
+        {
+            speed = Drive_ReadSpeedArg(argc, p1);
+            Drive_StrafeLeft(speed);
+            Drive_SendWheelAck("SL");
+        }
     }
     else if (strcmp(command, "SR") == 0)
     {
-        speed = Drive_ReadSpeedArg(argc, p1);
-        Drive_StrafeRight(speed);
-        Drive_SendWheelAck("SR");
+        if (Drive_MotionAllowed("SR") != 0U)
+        {
+            speed = Drive_ReadSpeedArg(argc, p1);
+            Drive_StrafeRight(speed);
+            Drive_SendWheelAck("SR");
+        }
     }
     else if (strcmp(command, "T") == 0)
     {
@@ -564,10 +716,22 @@ static void Drive_ParseCommand(char *line)
         {
             Drive_UART_Send("ERR USAGE: T speed angle\r\n");
         }
-        else
+        else if (Drive_MotionAllowed("T") != 0U)
         {
             Drive_Turn((int16_t)p1, (int16_t)p2);
             Drive_SendWheelAck("T");
+        }
+    }
+    else if (strcmp(command, "V") == 0)
+    {
+        if (argc < 4)
+        {
+            Drive_UART_Send("ERR USAGE: V vx vy wz\r\n");
+        }
+        else if (Drive_MotionAllowed("V") != 0U)
+        {
+            Drive_SetVector((int16_t)p1, (int16_t)p2, (int16_t)p3);
+            Drive_SendWheelAck("V");
         }
     }
     else if (strcmp(command, "W") == 0)
@@ -579,7 +743,7 @@ static void Drive_ParseCommand(char *line)
         {
             Drive_UART_Send("ERR USAGE: W fl fr rl rr\r\n");
         }
-        else
+        else if (Drive_MotionAllowed("W") != 0U)
         {
             Drive_SetWheelRaw((int16_t)p1, (int16_t)p2, (int16_t)p3, (int16_t)p4);
             Drive_SendWheelAck("W");
@@ -587,8 +751,83 @@ static void Drive_ParseCommand(char *line)
     }
     else if (strcmp(command, "S") == 0)
     {
+        if ((s_armed != 0U) && (s_mode == DRIVE_MODE_RC) && (s_failsafe_active == 0U))
+        {
+            Drive_RecordCommandActivity();
+        }
+
         Drive_Stop();
-        Drive_UART_Send("OK S\r\n");
+        Drive_UART_Sendf("OK S mode=%s armed=%d failsafe=%d\r\n",
+                         Drive_ModeName(s_mode),
+                         s_armed,
+                         s_failsafe_active);
+    }
+    else if (strcmp(command, "ARM") == 0)
+    {
+        Drive_Arm();
+    }
+    else if (strcmp(command, "DISARM") == 0)
+    {
+        Drive_Disarm();
+    }
+    else if (strcmp(command, "HB") == 0)
+    {
+        if ((s_armed != 0U) && (s_mode == DRIVE_MODE_RC) && (s_failsafe_active == 0U))
+        {
+            Drive_RecordCommandActivity();
+        }
+
+        if (argc >= 2)
+        {
+            Drive_UART_Sendf("OK HB seq=%d mode=%s armed=%d failsafe=%d\r\n",
+                             p1,
+                             Drive_ModeName(s_mode),
+                             s_armed,
+                             s_failsafe_active);
+        }
+        else
+        {
+            Drive_UART_Sendf("OK HB mode=%s armed=%d failsafe=%d\r\n",
+                             Drive_ModeName(s_mode),
+                             s_armed,
+                             s_failsafe_active);
+        }
+    }
+    else if (strcmp(command, "MODE") == 0)
+    {
+        int mode_argc = sscanf(line, "%11s %7s", command, mode_arg);
+
+        if (mode_argc < 2)
+        {
+            Drive_UART_Sendf("OK MODE mode=%s armed=%d failsafe=%d\r\n",
+                             Drive_ModeName(s_mode),
+                             s_armed,
+                             s_failsafe_active);
+        }
+        else
+        {
+            Drive_ToUpper(mode_arg);
+            if (strcmp(mode_arg, "RC") == 0)
+            {
+                Drive_SetMode(DRIVE_MODE_RC);
+            }
+            else if (strcmp(mode_arg, "AUTO") == 0)
+            {
+                Drive_SetMode(DRIVE_MODE_AUTO);
+            }
+            else if (strcmp(mode_arg, "TEST") == 0)
+            {
+                Drive_SetMode(DRIVE_MODE_TEST);
+            }
+            else if (strcmp(mode_arg, "SAFE") == 0)
+            {
+                Drive_SetMode(DRIVE_MODE_SAFE);
+            }
+            else
+            {
+                Drive_UART_Sendf("ERR UNKNOWN MODE: %s\r\n", mode_arg);
+            }
+        }
     }
     else if (strcmp(command, "SPD") == 0)
     {
@@ -608,8 +847,14 @@ static void Drive_ParseCommand(char *line)
     }
     else if (strcmp(command, "ST") == 0)
     {
-        Drive_UART_Sendf("OK ST default=%d step_limit=%d max_step_hz=%lu en=%d fl=%d fr=%d rl=%d rr=%d\r\n",
+        Drive_UART_Sendf("OK ST ver=%d mode=%s armed=%d failsafe=%d default=%d timeout=%lu max=%d step_limit=%d step_hz=%lu en=%d fl=%d fr=%d rl=%d rr=%d\r\n",
+                         DRIVE_PROTOCOL_VERSION,
+                         Drive_ModeName(s_mode),
+                         s_armed,
+                         s_failsafe_active,
                          s_default_speed,
+                         (unsigned long)DRIVE_CMD_TIMEOUT_MS,
+                         DRIVE_MAX_SPEED,
                          DRIVE_STEP_LIMIT,
                          (unsigned long)DRIVE_MAX_STEP_FREQ_HZ,
                          s_enable_requested,
@@ -626,7 +871,9 @@ static void Drive_ParseCommand(char *line)
     {
         Drive_UART_Send("CMD F/B/SL/SR [speed]\r\n");
         Drive_UART_Send("CMD T speed angle, angle=-90..90\r\n");
-        Drive_UART_Send("CMD W fl fr rl rr, S, SPD [speed], ST, PING, HELP\r\n");
+        Drive_UART_Send("CMD V vx vy wz, W fl fr rl rr\r\n");
+        Drive_UART_Send("CMD MODE RC/SAFE/TEST/AUTO, ARM, DISARM, HB [seq]\r\n");
+        Drive_UART_Send("CMD S, SPD [speed], ST, PING, HELP\r\n");
         Drive_UART_Send("speed maps to LV8731 STEP frequency, FR sets direction\r\n");
     }
     else
@@ -712,10 +959,25 @@ static void Drive_ToUpper(char *text)
 
 static void Drive_UART_Send(const char *text)
 {
-    (void)HAL_UART_Transmit(&DRIVE_UART_HANDLE,
-                            (uint8_t *)text,
-                            (uint16_t)strlen(text),
-                            DRIVE_UART_TX_TIMEOUT);
+    USART_TypeDef *uart = DRIVE_UART_HANDLE.Instance;
+
+    if ((text == NULL) || (uart == NULL))
+    {
+        return;
+    }
+
+    while (*text != '\0')
+    {
+        if (Drive_UART_WaitFlag(UART_FLAG_TXE) == 0U)
+        {
+            return;
+        }
+
+        uart->DR = (uint8_t)(*text & 0xFFU);
+        text++;
+    }
+
+    (void)Drive_UART_WaitFlag(UART_FLAG_TC);
 }
 
 static void Drive_UART_Sendf(const char *format, ...)
@@ -742,10 +1004,40 @@ static void Drive_UART_Sendf(const char *format, ...)
     Drive_UART_Send(tx_buf);
 }
 
+static uint8_t Drive_UART_WaitFlag(uint32_t flag)
+{
+    uint32_t wait = DRIVE_UART_TX_WAIT_LOOPS;
+
+    while ((__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, flag) == RESET) && (wait > 0U))
+    {
+        wait--;
+    }
+
+    return (wait > 0U) ? 1U : 0U;
+}
+
+static void Drive_UART_ClearErrors(void)
+{
+    volatile uint32_t tmp;
+
+    if ((__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_PE) != RESET) ||
+        (__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_FE) != RESET) ||
+        (__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_NE) != RESET) ||
+        (__HAL_UART_GET_FLAG(&DRIVE_UART_HANDLE, UART_FLAG_ORE) != RESET))
+    {
+        tmp = DRIVE_UART_HANDLE.Instance->SR;
+        tmp = DRIVE_UART_HANDLE.Instance->DR;
+        (void)tmp;
+    }
+}
+
 static void Drive_SendWheelAck(const char *command_name)
 {
-    Drive_UART_Sendf("OK %s en=%d fl=%d fr=%d rl=%d rr=%d\r\n",
+    Drive_UART_Sendf("OK %s mode=%s armed=%d failsafe=%d en=%d fl=%d fr=%d rl=%d rr=%d\r\n",
                      command_name,
+                     Drive_ModeName(s_mode),
+                     s_armed,
+                     s_failsafe_active,
                      s_enable_requested,
                      s_last_front_left,
                      s_last_front_right,

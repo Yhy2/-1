@@ -14,6 +14,8 @@ extern "C" {
 #define DRIVE_MAX_STEP_FREQ_HZ       4000U
 #define DRIVE_STEP_MIN_HALF_US       125U
 #define DRIVE_MAX_TURN_ANGLE_DEG     90
+#define DRIVE_PROTOCOL_VERSION       1
+#define DRIVE_CMD_TIMEOUT_MS         500U
 
 HAL_StatusTypeDef Drive_Init(void);
 void Drive_Task(void);
